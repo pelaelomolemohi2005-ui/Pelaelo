@@ -1,0 +1,278 @@
+name: pelaelo
+
+# pelaelo — Windows RDP over Tailscale, on a GitHub-hosted runner.
+#
+# Setup:
+#   1. Tailscale admin console -> Settings -> Keys -> generate an auth key (reusable).
+#   2. Repo -> Settings -> Secrets and variables -> Actions -> New repository secret
+#      Name: TAILSCALE_AUTHKEY   Value: <the key>
+#   3. (optional) Same place, add a fine-grained PAT with "Actions: write" as
+#      Name: GH_PAT   -> lets the job re-dispatch itself just before the 6h cap,
+#      so the machine keeps coming back automatically.
+#   4. Actions tab -> pelaelo -> Run workflow.
+#   5. Connect with any RDP client to  <hostname>:3389  (hostname is printed in the log)
+#      user: pelaelo   pass: thegun123
+#
+# Note: GitHub-hosted runners are capped at 6 hours per job, 16 GB RAM (public repos,
+# 4 vCPU) and ~14 GB of C: drive. There is no way around those on a hosted runner.
+# For a real 24/7 box with 1 TB disk you need a self-hosted runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      startup_url:
+        description: "URL of the .bat to auto-run on logon (blank = default)"
+        required: false
+        default: ""
+      disable_defender:
+        description: "Disable Defender real-time scanning (easier app installs)"
+        required: false
+        type: boolean
+        default: true
+
+env:
+  RDP_USER: pelaelo
+  RDP_PASS: thegun123
+  DEFAULT_STARTUP_URL: "https://gitlab.com/MR.English2008/pcme_rdp/-/raw/main/Downloads.bat"
+
+jobs:
+  pelaelo:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Machine specs
+        shell: pwsh
+        run: |
+          $cs   = Get-CimInstance Win32_ComputerSystem
+          $os   = Get-CimInstance Win32_OperatingSystem
+          $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+          Write-Host "CPU : $((Get-CimInstance Win32_Processor).Name)"
+          Write-Host "RAM : $([math]::Round($cs.TotalPhysicalMemory/1GB,1)) GB"
+          Write-Host "Disk: $([math]::Round($disk.Size/1GB,1)) GB total / $([math]::Round($disk.FreeSpace/1GB,1)) GB free"
+          Write-Host "OS  : $($os.Caption) $($os.Version)"
+
+      - name: Enable RDP + firewall
+        shell: pwsh
+        run: |
+          $ts  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+          $rdp = "$ts\WinStations\RDP-Tcp"
+
+          Set-ItemProperty -Path $ts  -Name 'fDenyTSConnections' -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name 'UserAuthentication'  -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name 'SecurityLayer'       -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name 'MinEncryptionLevel'  -Value 1 -Force
+          Set-ItemProperty -Path $rdp -Name 'fEnableWinStation'   -Value 1 -Force
+          Set-ItemProperty -Path $rdp -Name 'PortNumber'          -Value 3389 -Force
+
+          netsh advfirewall firewall delete rule name="pelaelo-rdp" | Out-Null
+          netsh advfirewall firewall add rule name="pelaelo-rdp" dir=in action=allow protocol=TCP localport=3389 profile=any | Out-Null
+
+          try { Restart-Service -Name TermService -Force -ErrorAction Stop }
+          catch { Write-Host "TermService restart: $($_.Exception.Message)" }
+
+          Write-Host "RDP enabled on TCP 3389"
+
+      - name: Create admin user
+        shell: pwsh
+        run: |
+          $user = $env:RDP_USER
+          $pass = $env:RDP_PASS
+
+          # relax the local password policy so the requested password is accepted
+          try {
+            $inf = Join-Path $env:TEMP 'secpol.inf'
+            secedit /export /cfg $inf /areas SECURITYPOLICY | Out-Null
+            $c = Get-Content $inf
+            $c = $c -replace 'PasswordComplexity\s*=\s*1', 'PasswordComplexity = 0'
+            $c = $c -replace 'MinimumPasswordLength\s*=\s*\d+', 'MinimumPasswordLength = 0'
+            $c | Set-Content -Path $inf -Encoding Unicode
+            secedit /configure /db (Join-Path $env:TEMP 'secpol.sdb') /cfg $inf /areas SECURITYPOLICY | Out-Null
+          } catch { Write-Host "policy relax skipped: $($_.Exception.Message)" }
+
+          $secure = ConvertTo-SecureString $pass -AsPlainText -Force
+          if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true
+          } else {
+            New-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true -AccountNeverExpires -FullName $user | Out-Null
+          }
+
+          # SIDs: S-1-5-32-544 = Administrators, S-1-5-32-555 = Remote Desktop Users
+          Add-LocalGroupMember -Group (Get-LocalGroup -SID 'S-1-5-32-544') -Member $user -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group (Get-LocalGroup -SID 'S-1-5-32-555') -Member $user -ErrorAction SilentlyContinue
+
+          Write-Host "user ready: $user (Administrators + Remote Desktop Users)"
+
+      - name: Identity hardening (best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          function Set-Reg($path, $name, $value) {
+            if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
+            Set-ItemProperty -Path $path -Name $name -Value $value -Force
+          }
+
+          # make the OS report itself as Windows 11 Pro instead of Windows Server
+          $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          Set-Reg $cv 'ProductName'    'Windows 11 Pro'
+          Set-Reg $cv 'EditionID'      'Professional'
+          Set-Reg $cv 'DisplayVersion' '24H2'
+
+          # fake a consumer laptop in the hardware info WMI reads
+          $si = 'HKLM:\SYSTEM\CurrentControlSet\Control\SystemInformation'
+          Set-Reg $si 'SystemManufacturer' 'ASUSTeK COMPUTER INC.'
+          Set-Reg $si 'SystemProductName'  'ROG Strix G16 G614JV'
+          Set-Reg $si 'SystemVersion'      '1.0'
+          Set-Reg $si 'SystemSKU'          'G614JV'
+          Set-Reg $si 'BIOSVendor'         'American Megatrends International, LLC.'
+          Set-Reg $si 'BIOSVersion'        'G614JV.312'
+          Set-Reg $si 'BIOSReleaseDate'    '03/14/2024'
+
+          $bios = 'HKLM:\HARDWARE\DESCRIPTION\System\BIOS'
+          Set-Reg $bios 'SystemManufacturer'    'ASUSTeK COMPUTER INC.'
+          Set-Reg $bios 'SystemProductName'     'ROG Strix G16 G614JV'
+          Set-Reg $bios 'SystemFamily'          'ROG Strix'
+          Set-Reg $bios 'BIOSVendor'            'American Megatrends International, LLC.'
+          Set-Reg $bios 'BIOSVersion'           'G614JV.312'
+          Set-Reg $bios 'BIOSReleaseDate'       '03/14/2024'
+          Set-Reg $bios 'BaseBoardManufacturer' 'ASUSTeK COMPUTER INC.'
+          Set-Reg $bios 'BaseBoardProduct'      'G614JV'
+
+          Write-Host "identity spoof applied"
+
+      - name: Defender off (optional)
+        if: ${{ inputs.disable_defender }}
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true
+          Add-MpPreference -ExclusionPath 'C:\Users'
+          Set-MpPreference -MAPSReporting 0
+          Write-Host "defender real-time monitoring off"
+
+      - name: Install Tailscale
+        shell: pwsh
+        run: |
+          $msi  = "$env:TEMP\tailscale.msi"
+          $urls = @(
+            'https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi',
+            'https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi'
+          )
+          $ok = $false
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest -Uri $u -OutFile $msi -UseBasicParsing
+              if ((Get-Item $msi).Length -gt 1MB) { $ok = $true; break }
+            } catch { Write-Host "download failed: $u" }
+          }
+          if (-not $ok) { throw "could not download the tailscale installer" }
+
+          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+          Remove-Item $msi -Force -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" version
+
+      - name: Connect Tailscale
+        shell: pwsh
+        run: |
+          $ts     = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $tsHost = "pelaelo-$env:GITHUB_RUN_ID"
+
+          & $ts up --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" --hostname=$tsHost
+
+          $ip = $null
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 3
+            $ip = ((& $ts ip -4) -join '').Trim()
+          }
+          if (-not $ip) { throw "tailscale did not get an IPv4 address" }
+
+          "TAILSCALE_IP=$ip"   | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TS_HOSTNAME=$tsHost" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          Write-Host "tailscale hostname: $tsHost"
+          Write-Host "tailscale ip      : $ip"
+
+      - name: Verify RDP
+        shell: pwsh
+        run: |
+          $ok = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Quiet
+          if (-not $ok) { throw "port 3389 not reachable on $env:TAILSCALE_IP" }
+          Write-Host "RDP port reachable on $env:TAILSCALE_IP:3389"
+
+      - name: Access info + startup script + keep alive
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          STARTUP_URL: ${{ inputs.startup_url }}
+        run: |
+          $user = $env:RDP_USER
+          $pass = $env:RDP_PASS
+          $url  = $env:STARTUP_URL
+          if ([string]::IsNullOrWhiteSpace($url)) { $url = $env:DEFAULT_STARTUP_URL }
+
+          $profilePath = "C:\Users\$user"
+          $startupPath = "$profilePath\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $batPath     = "$startupPath\Downloads.bat"
+
+          Write-Host "================= RDP ACCESS ================="
+          Write-Host "Address : $env:TS_HOSTNAME  ($env:TAILSCALE_IP):3389"
+          Write-Host "Username: $user"
+          Write-Host "Password: $pass"
+          Write-Host "=============================================="
+
+          $summary = @"
+          ### pelaelo RDP
+
+          | | |
+          |---|---|
+          | Address | ``$env:TS_HOSTNAME`` / ``$env:TAILSCALE_IP`` port ``3389`` |
+          | Username | ``$user`` |
+          | Password | ``$pass`` |
+          "@
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          # try to materialise the profile right now so the Startup folder exists
+          try {
+            $cred = [System.Management.Automation.PSCredential]::new($user, (ConvertTo-SecureString $pass -AsPlainText -Force))
+            $p = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList '/c exit' -Credential $cred -WorkingDirectory "$env:SystemRoot\Temp" -WindowStyle Hidden -PassThru
+            if (-not $p.WaitForExit(20000)) { $p.Kill() }
+          } catch { Write-Host "profile pre-create skipped" }
+
+          $deployed     = $false
+          $redispatched = $false
+          $deadline     = (Get-Date).AddMinutes(354)
+
+          while ($true) {
+            if (-not $deployed -and (Test-Path $profilePath)) {
+              try {
+                New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
+                Invoke-WebRequest -Uri $url -OutFile $batPath -UseBasicParsing
+                Write-Host "startup script ready: $batPath"
+                Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$batPath`"" -WindowStyle Hidden
+                $deployed = $true
+              } catch {
+                Write-Host "startup script failed: $($_.Exception.Message)"
+                $deployed = $true
+              }
+            }
+
+            # just before the 6h cap, queue a fresh run so the machine comes back up
+            if (-not $redispatched -and $env:GH_PAT -and (Get-Date) -ge $deadline) {
+              try {
+                $wf = $null; $refName = $null
+                if ($env:GITHUB_WORKFLOW_REF -match '^.+?/\.github/workflows/([^@]+)@(.+)$') {
+                  $wf = $Matches[1]; $refName = $Matches[2]
+                }
+                if ($wf) {
+                  $headers = @{ Authorization = "Bearer $env:GH_PAT"; Accept = 'application/vnd.github+json' }
+                  $body    = @{ ref = $refName } | ConvertTo-Json
+                  Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/$wf/dispatches" -Headers $headers -Body $body | Out-Null
+                  Write-Host "re-dispatched a fresh run to keep the service up"
+                }
+              } catch { Write-Host "re-dispatch failed: $($_.Exception.Message)" }
+              $redispatched = $true
+            }
+
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] pelaelo RDP alive - cancel the workflow to shut it down"
+            Start-Sleep -Seconds 300
+          }
