@@ -3,19 +3,17 @@ name: pelaelo
 # pelaelo — Windows RDP over Tailscale, on a GitHub-hosted runner.
 #
 # Setup:
-#   1. Tailscale admin console -> Settings -> Keys -> generate an auth key (reusable).
+#   1. Tailscale admin console -> Settings -> Keys -> generate a REUSABLE auth key.
 #   2. Repo -> Settings -> Secrets and variables -> Actions -> New repository secret
 #      Name: TAILSCALE_AUTHKEY   Value: <the key>
 #   3. (optional) Same place, add a fine-grained PAT with "Actions: write" as
-#      Name: GH_PAT   -> lets the job re-dispatch itself just before the 6h cap,
-#      so the machine keeps coming back automatically.
+#      Name: GH_PAT   -> lets the job re-dispatch itself just before the 6h cap.
 #   4. Actions tab -> pelaelo -> Run workflow.
 #   5. Connect with any RDP client to  <hostname>:3389  (hostname is printed in the log)
 #      user: pelaelo   pass: thegun123
 #
-# Note: GitHub-hosted runners are capped at 6 hours per job, 16 GB RAM (public repos,
-# 4 vCPU) and ~14 GB of C: drive. There is no way around those on a hosted runner.
-# For a real 24/7 box with 1 TB disk you need a self-hosted runner.
+# Every step now has its own timeout, so a stalled step fails visibly instead of
+# freezing everything after it (GitHub runs steps strictly one after another).
 
 on:
   workflow_dispatch:
@@ -41,8 +39,20 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Preflight (check the Tailscale auth key)
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $key = "${{ secrets.TAILSCALE_AUTHKEY }}"
+          if ([string]::IsNullOrWhiteSpace($key)) {
+            throw "TAILSCALE_AUTHKEY secret is missing or empty. Add it under Settings -> Secrets and variables -> Actions (reusable auth key from the Tailscale admin console)."
+          }
+          Write-Host "TAILSCALE_AUTHKEY is set ($($key.Length) chars)"
+          if ($key.Length -lt 20) { Write-Host "WARNING: that key looks too short for a Tailscale auth key" }
+
       - name: Machine specs
         shell: pwsh
+        timeout-minutes: 5
         run: |
           $cs   = Get-CimInstance Win32_ComputerSystem
           $os   = Get-CimInstance Win32_OperatingSystem
@@ -54,6 +64,7 @@ jobs:
 
       - name: Enable RDP + firewall
         shell: pwsh
+        timeout-minutes: 5
         run: |
           $ts  = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
           $rdp = "$ts\WinStations\RDP-Tcp"
@@ -75,6 +86,7 @@ jobs:
 
       - name: Create admin user
         shell: pwsh
+        timeout-minutes: 5
         run: |
           $user = $env:RDP_USER
           $pass = $env:RDP_PASS
@@ -92,9 +104,9 @@ jobs:
 
           $secure = ConvertTo-SecureString $pass -AsPlainText -Force
           if (Get-LocalUser -Name $user -ErrorAction SilentlyContinue) {
-            Set-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true
+            Set-LocalUser -Name $user -Password $secure -PasswordNeverExpires:$true
           } else {
-            New-LocalUser -Name $user -Password $secure -PasswordNeverExpires $true -AccountNeverExpires -FullName $user | Out-Null
+            New-LocalUser -Name $user -Password $secure -PasswordNeverExpires:$true -AccountNeverExpires -FullName $user | Out-Null
           }
 
           # SIDs: S-1-5-32-544 = Administrators, S-1-5-32-555 = Remote Desktop Users
@@ -105,6 +117,7 @@ jobs:
 
       - name: Identity hardening (best effort)
         shell: pwsh
+        timeout-minutes: 3
         continue-on-error: true
         run: |
           function Set-Reg($path, $name, $value) {
@@ -143,6 +156,7 @@ jobs:
       - name: Defender off (optional)
         if: ${{ inputs.disable_defender }}
         shell: pwsh
+        timeout-minutes: 5
         continue-on-error: true
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true
@@ -152,6 +166,7 @@ jobs:
 
       - name: Install Tailscale
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $msi  = "$env:TEMP\tailscale.msi"
           $urls = @(
@@ -161,46 +176,87 @@ jobs:
           $ok = $false
           foreach ($u in $urls) {
             try {
-              Invoke-WebRequest -Uri $u -OutFile $msi -UseBasicParsing
+              Invoke-WebRequest -Uri $u -OutFile $msi -UseBasicParsing -TimeoutSec 120
               if ((Get-Item $msi).Length -gt 1MB) { $ok = $true; break }
-            } catch { Write-Host "download failed: $u" }
+            } catch { Write-Host "download failed: $u - $($_.Exception.Message)" }
           }
           if (-not $ok) { throw "could not download the tailscale installer" }
 
-          Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -Wait
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /quiet /norestart" -PassThru
+          if (-not $p.WaitForExit(300000)) {
+            try { $p.Kill() } catch {}
+            throw "tailscale installer did not finish in 5 minutes"
+          }
+          Write-Host "msiexec exit code: $($p.ExitCode)"
           Remove-Item $msi -Force -ErrorAction SilentlyContinue
+
+          $svc = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+          if ($svc -and $svc.Status -ne 'Running') { Start-Service -Name Tailscale -ErrorAction SilentlyContinue }
           & "$env:ProgramFiles\Tailscale\tailscale.exe" version
 
       - name: Connect Tailscale
         shell: pwsh
+        timeout-minutes: 8
         run: |
-          $ts     = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          $tsHost = "pelaelo-$env:GITHUB_RUN_ID"
+          $ts  = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $key = "${{ secrets.TAILSCALE_AUTHKEY }}"
+          if ([string]::IsNullOrWhiteSpace($key)) { throw "TAILSCALE_AUTHKEY is empty" }
 
-          & $ts up --authkey="${{ secrets.TAILSCALE_AUTHKEY }}" --hostname=$tsHost
+          $tsHost = "pelaelo-$env:GITHUB_RUN_ID"
+          $outLog = Join-Path $env:TEMP 'tsup.out'
+          $errLog = Join-Path $env:TEMP 'tsup.err'
+
+          # launch in the background so we can bound the wait ourselves
+          $proc = Start-Process -FilePath $ts `
+            -ArgumentList @('up', "--authkey=$key", "--hostname=$tsHost", '--reset') `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog `
+            -PassThru -WindowStyle Hidden
 
           $ip = $null
-          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+          for ($i = 0; $i -lt 40; $i++) {
             Start-Sleep -Seconds 3
             $ip = ((& $ts ip -4) -join '').Trim()
+            if ($ip) { break }
+            if ($proc.HasExited -and $proc.ExitCode -ne 0) { break }
           }
-          if (-not $ip) { throw "tailscale did not get an IPv4 address" }
+
+          if (-not $ip) {
+            Write-Host "--- tailscale up stdout ---"
+            if (Test-Path $outLog) { Get-Content $outLog -Tail 40 | ForEach-Object { Write-Host $_ } }
+            Write-Host "--- tailscale up stderr ---"
+            if (Test-Path $errLog) { Get-Content $errLog -Tail 40 | ForEach-Object { Write-Host $_ } }
+            if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
+            throw "tailscale up did not produce an IPv4 address in 2 minutes. Usual causes: the auth key is invalid/expired/already used (reusable key needed), or the tailnet requires device approval (check Machines in the Tailscale admin console)."
+          }
+
+          if (-not $proc.HasExited) { try { $proc.Kill() } catch {} }
 
           "TAILSCALE_IP=$ip"   | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "TS_HOSTNAME=$tsHost" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           Write-Host "tailscale hostname: $tsHost"
           Write-Host "tailscale ip      : $ip"
+          & $ts status | Out-String | Write-Host
 
       - name: Verify RDP
         shell: pwsh
+        timeout-minutes: 3
         run: |
-          $ok = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -InformationLevel Quiet
-          if (-not $ok) { throw "port 3389 not reachable on $env:TAILSCALE_IP" }
-          Write-Host "RDP port reachable on $env:TAILSCALE_IP:3389"
+          $ip = $env:TAILSCALE_IP
+          $client = [System.Net.Sockets.TcpClient]::new()
+          try {
+            $task = $client.ConnectAsync($ip, 3389)
+            if (-not $task.Wait(8000) -or -not $client.Connected) {
+              throw "port 3389 not reachable on ${ip}:3389"
+            }
+          } finally {
+            $client.Dispose()
+          }
+          Write-Host "RDP port reachable on ${ip}:3389"
 
       - name: Access info + startup script + keep alive
         shell: pwsh
+        timeout-minutes: 355
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
           STARTUP_URL: ${{ inputs.startup_url }}
@@ -246,7 +302,7 @@ jobs:
             if (-not $deployed -and (Test-Path $profilePath)) {
               try {
                 New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                Invoke-WebRequest -Uri $url -OutFile $batPath -UseBasicParsing
+                Invoke-WebRequest -Uri $url -OutFile $batPath -UseBasicParsing -TimeoutSec 60
                 Write-Host "startup script ready: $batPath"
                 Start-Process -FilePath 'cmd.exe' -ArgumentList "/c `"$batPath`"" -WindowStyle Hidden
                 $deployed = $true
